@@ -1,0 +1,18 @@
+services:
+  debate-api:
+    build: .
+    image: debate-director-api:latest
+    container_name: debate-director-api
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库放在命名卷中，容器重建后状态保留
+      DEBATE_DB: /data/debate.db
+      # 首次启动且库为空时载入内置演示赛程（含跨场改名 / 撞队场景）
+      AUTO_SEED: "1"
+    volumes:
+      - debate-data:/data
+    restart: unless-stopped
+
+volumes:
+  debate-data:
