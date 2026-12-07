@@ -228,6 +228,20 @@ def test_infeasible_swap_rolls_back_and_keeps_old_table(client):
                e["result"]["code"] == "SWAP_INFEASIBLE" for e in events)
 
 
+def test_infeasible_setup_returns_409_and_rolls_back(client):
+    """首次受理就排不出：409 SETUP_INFEASIBLE，库保持为空（回归：曾误用 e.message）。"""
+    bad = {
+        "teams": [{"id": "a", "name": "A", "aliases": ["同"]},
+                  {"id": "b", "name": "B", "aliases": ["同"]}],
+        "matches": [{"id": "m1", "home_team_id": "a", "away_team_id": "b"}],
+    }
+    r = client.post("/api/setup", json=bad)
+    assert r.status_code == 409, r.text
+    body = r.json()["error"]
+    assert body["code"] == "SETUP_INFEASIBLE" and body["message"]
+    assert client.get("/api/state").json()["teams"] == []
+
+
 def test_state_persists_in_sqlite_file(db_path):
     service.setup_competition(seed.canonical_setup(), db_path=db_path)
     again = service.get_state(db_path=db_path)

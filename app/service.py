@@ -10,18 +10,10 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from . import db
+from . import ballot, db
+from .errors import ApiError
 from .models import RegisterIn, SetupIn, SwapIn
 from .solver import InfeasibleError, solve_table
-
-
-class ApiError(Exception):
-    def __init__(self, status_code: int, code: str, message: str, details: Any = None):
-        super().__init__(message)
-        self.status_code = status_code
-        self.code = code
-        self.message = message
-        self.details = details
 
 
 def _now() -> str:
@@ -171,6 +163,8 @@ def setup_competition(payload: SetupIn | dict, db_path: str | None = None,
     try:
         db.init_db(conn)
         with db.write_tx(conn) as c:
+            # 重载赛程：旧票局停收、旧口播稿作废（随后赛程表整单替换）
+            archived = ballot.archive_all(c, "赛程重载（setup/seed），旧票局停收、旧稿作废")
             # 新的受理整单替换旧赛况；删除与写入在同一事务，求解失败即整体回滚
             c.execute("DELETE FROM events")
             c.execute("DELETE FROM team_names")
@@ -199,7 +193,7 @@ def setup_competition(payload: SetupIn | dict, db_path: str | None = None,
             except InfeasibleError as e:
                 # 记录退回原因到独立事务会更清晰，但当前事务即将回滚；
                 # 这里直接抛出，由路由层返回 409，库保持旧表（首次受理则为空）。
-                raise ApiError(409, "SETUP_INFEASIBLE", e.message,
+                raise ApiError(409, "SETUP_INFEASIBLE", str(e),
                                {"reason": e.reason, "conflicts": e.conflicts}) from e
 
             for tid in team_ids:
@@ -219,6 +213,7 @@ def setup_competition(payload: SetupIn | dict, db_path: str | None = None,
             snap = load_snapshot(c)
             snap["event_seq"] = seq
             snap["solve"] = {"explored_nodes": outcome.explored_nodes}
+            snap["ballot_archive"] = archived
             return snap
     finally:
         conn.close()
@@ -234,10 +229,11 @@ def reset_state(db_path: str | None = None) -> dict[str, Any]:
     try:
         db.init_db(conn)
         with db.write_tx(conn) as c:
+            archived = ballot.archive_all(c, "赛程清空（reset），旧票局停收、旧稿作废")
             for table in ("events", "team_names", "matches", "teams", "meta"):
                 c.execute(f"DELETE FROM {table}")
             c.execute("DELETE FROM sqlite_sequence WHERE name='events'")
-        return {"ok": True, "message": "已清空全部赛况与队名表"}
+        return {"ok": True, "message": "已清空全部赛况与队名表", "ballot_archive": archived}
     finally:
         conn.close()
 

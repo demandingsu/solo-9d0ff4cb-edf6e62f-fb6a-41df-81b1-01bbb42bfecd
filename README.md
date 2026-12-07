@@ -1,4 +1,4 @@
-# 辩论赛导播 · 短队名表服务（FastAPI + SQLite + Docker Compose）
+# 辩论赛导播 · 短队名表 + 票局口播稿服务（FastAPI + SQLite + Docker Compose）
 
 辩论赛导播为每场画面配置短队名：受理**对阵 + 至多 16 支队伍（含候补）**，
 每队可报**至多 3 个简称**；排出的队名表保证**同队跨场同一个简称、同场两队不重名**。
@@ -6,6 +6,12 @@
 临时换队可**一次调整多场未上屏对阵**，在保住锁定简称的前提下，
 使“换队前后都参赛的队”改名数最少，并列出改名队与新简称；**排不出则整体退回**，
 继续用原对阵和队名表。登记与换队并发时，各自按**入账（提交事务）时的状态**判断。
+
+营收环节：**已上屏的场次可开一次票局**（评委席 3～15）；按票局与席位投票，
+可改投或撤票，**每席只计当前一票**。把所有未交票都算给对手仍能领先，才可领取
+**带编号、对阵和胜方简称的口播稿**；重复领取同一份有效稿沿用原号。
+导播可按编号查稿能否播；票数一度不足以锁定稿上胜方时旧号作废，后来又能判胜时另发新号。
+领稿与改票并发按入账顺序判断；重载/清空赛程后旧票局停收、旧稿作废。
 
 - 交互文档：启动后打开 <http://localhost:8000/docs>（Swagger UI），另有 `/redoc` 与首页 `/`
 - 持久化：SQLite（WAL），文件路径由 `DEBATE_DB` 指定，容器内为 `/data/debate.db`（命名卷）
@@ -46,7 +52,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ```bash
 pip install pytest httpx        # httpx 已在 requirements 中（TestClient/实测脚本使用）
-pytest -q                        # 21 个用例：求解器、API、真线程并发赛跑
+pytest -q                        # 38 个用例：求解器、API、票局/口播稿、真线程并发赛跑
 python scripts/live_check.py     # 起真实 uvicorn 跑完整剧情，转录到 docs/live_check_transcript.txt
 ```
 
@@ -75,6 +81,27 @@ python scripts/live_check.py     # 起真实 uvicorn 跑完整剧情，转录到
    （把只有单简称“同阈”的 t_y/t_z 配成 m2）→ `409 SWAP_INFEASIBLE`，
    原对阵与队名表不变，`/api/events` 可见 `swap_rejected` 留痕。
 
+### 票局 / 口播稿演示路径
+
+9. 重新 `POST /api/demo/seed` + `POST /api/register`（m1 上屏）后，
+   `POST /api/ballots` body `{"match_id":"m1","seats":5}` — 开 5 席票局。
+   未上屏场次开局返回 `409 MATCH_NOT_SCREENED`；席位越界 422。
+10. `POST /api/ballots/{id}/votes` body `{"seat":1,"team_id":"t_qf"}` — 第 1 席投清风；
+    再投同一席即改投；`DELETE /api/ballots/{id}/votes/{seat}` 撤票。
+    每席只计当前一票；`GET /api/ballots/{id}` 看计票与 `locked_winner_team_id`。
+11. 5 席中给清风 3 票（2 席未交）时，对手即便拿完剩余 2 票也只有 2 票 → 已锁定；
+    `POST /api/scripts` body `{"session_id": id}` 领取口播稿，得编号 1。
+    票不够（如只有 2 票）时返回 `409 WINNER_NOT_LOCKED`。
+12. `GET /api/scripts/1` — `playable:true` 即可口播。再领同一份返回 `reused:true` 沿用编号 1。
+13. 改投两席清风→明月（例如席位 1、2 投 `t_my`）：清风只剩 1 票、不再锁定，
+    改投事务内旧稿 1 立即 `voided`；`GET /api/scripts/1` 返回 `playable:false` 与作废原因。
+    再给明月补到 3 票后领稿得**新号**（2），旧号永不复用。
+14. `POST /api/demo/seed` 重载赛程：响应 `ballot_archive` 显示关闭票局数与作废稿数；
+    旧票局投票返回 `409 BALLOT_CLOSED`，`GET /api/scripts/2` 仍可查但 `playable:false`。
+    `POST /api/demo/reset` 清空同理。
+15. `POST /api/demo/ballot`（body `{"seats":5}`）— 一键完成「登记 m1 + 开票局」，
+    首页 `/` 也提供投票 / 领稿按钮与稿件表。
+
 ## 四、HTTP API 一览
 
 | 方法 | 路径 | 说明 |
@@ -89,6 +116,15 @@ python scripts/live_check.py     # 起真实 uvicorn 跑完整剧情，转录到
 | POST | `/api/demo/seed` | 载入内置剧情（`canonical` / `infeasible`） |
 | POST | `/api/demo/reset` | 清空状态 |
 | POST | `/api/demo/cross-swap` / `race-swap` / `lock-preserve-swap` | 剧情快捷动作 |
+| POST | `/api/demo/ballot` | 登记 m1 并开 5 席票局（演示一键） |
+| POST | `/api/ballots` | 开票局：`{match_id, seats(3..15)}`，仅限已上屏场次、每场一个开放票局 |
+| GET | `/api/ballots?status=` | 列出票局与计票/稿件 |
+| GET | `/api/ballots/{session_id}` | 票局详情：每席当前票、计票、锁定胜方、稿件 |
+| POST | `/api/ballots/{session_id}/votes` | 投票/改投：`{seat, team_id}`（team 只能在场两队） |
+| DELETE | `/api/ballots/{session_id}/votes/{seat}` | 撤票（幂等） |
+| POST | `/api/scripts` | 领口播稿：`{session_id, winner_team_id?}`；同稿沿用原号 |
+| GET | `/api/scripts?session_id=` | 列出稿件（含 `playable`） |
+| GET | `/api/scripts/{number}` | 按编号查稿能否口播 |
 
 ### `POST /api/setup` 示例
 
@@ -144,7 +180,7 @@ python scripts/live_check.py     # 起真实 uvicorn 跑完整剧情，转录到
 ## 五、一致性与并发模型
 
 - 每个写请求一个 SQLite 连接，事务以 `BEGIN IMMEDIATE` 开始：立即取写锁，
-  并发的登记/换队在数据库层串行化；后入账事务读到的一定是先入账事务已提交的状态，
+  并发的登记/换队/投票/领稿在数据库层串行化；后入账事务读到的一定是先入账事务已提交的状态，
   即“按各自入账时的状态判断”。`busy_timeout=30s`，WAL 模式。
 - 校验、求解、写入在同一事务；失败即 `ROLLBACK`，业务状态不变；
   被退回的换队另写 `swap_rejected` 审计事件（同事务留痕后提交）。
@@ -152,22 +188,29 @@ python scripts/live_check.py     # 起真实 uvicorn 跑完整剧情，转录到
   MRV 变量序 + 偏好值序 + 分支限界，规模 ≤16 队 / 每域 ≤3 值，实测节点数十至数百。
   目标字典序：① 换队前后都参赛的队中改名数最少；② 全表相对旧表变动队数最少（稳定 tie-break）。
   已用 40 个随机小实例与暴力枚举比对最优值（`tests/test_solver.py`）。
+- **票局锁定判定**：`2 * 该队得票 > 席位总数`（等价于“对手拿完剩余未交票仍落后”）。
+- **稿件作废不依赖查稿**：每次投票/改投/撤票都在**同一入账事务**内复算并立即作废
+  不再锁定的有效稿；因此两次改投之间没有人查稿也不会漏作废。
+- **重载/清空归档在同一事务**：`setup` / `seed` / `reset` 关闭所有开放票局并作废所有有效稿，
+  行保留（`status=closed/voided`）以支持按编号查“已作废”。
 
 ## 六、目录
 
 ```
 app/
   config.py    环境配置（DEBATE_DB / AUTO_SEED / 上限）
-  db.py        SQLite 连接、schema、write_tx
+  db.py        SQLite 连接、schema（含票局/稿件表）、write_tx
+  errors.py    业务异常 ApiError
   models.py    Pydantic v2 请求模型与校验
   solver.py    精确 CSP 求解 + 最小改名优化
   seed.py      内置演示剧情（canonical / infeasible 与各批次）
   service.py   事务业务层：setup/register/swap/state/events
+  ballot.py    票局计票、锁定胜方、口播稿编号/作废/归档
   main.py      FastAPI 路由、异常处理、首页、lifespan 自动播种
 scripts/
   live_check.py            真实 uvicorn HTTP 端到端实测
   docs/live_check_transcript.txt  最近一次实测完整转录
-tests/         21 个 pytest 用例（含 10 轮真线程并发赛跑）
+tests/         38 个 pytest 用例（求解器、API、票局/口播稿、真线程并发赛跑）
 Dockerfile / docker-compose.yml / requirements.txt / .dockerignore
 REPORT.md      功能清单、实测结果、余项
 ```

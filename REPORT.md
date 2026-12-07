@@ -1,168 +1,156 @@
-# 验收报告：辩论赛导播短队名表服务
+# 验收报告：辩论赛导播短队名表 + 票局口播稿服务
 
-日期：2026-12-07　工作区：`/workspace`（git 分支 `main`，基线提交 `deac82b`）
+日期：2026-12-07　工作区：`/workspace`（git 分支 `main`）
+本次在基线（队名表服务）之上新增：**已上屏场次开票局、按席位投票/改投/撤票、
+锁定胜方领编号口播稿、按编号查能否播、票不足自动作废旧稿、重载/清空归档**。
 
-## 1. 需求逐条落实
+## 1. 本轮新增需求逐条落实
 
 | 原题要求 | 落实位置与做法 |
 |---|---|
-| FastAPI 接收对阵和最多 16 支队伍（含候补），每队至多 3 个简称 | `app/models.py`：`SetupIn.teams` 1..16、`TeamIn.aliases` 1..3，Pydantic 校验 + 去重保序/非空/长度；`alternate` 标记候补；`POST /api/setup` |
-| 排出队名表：同队跨场同一简称；同场两队不重名 | 求解器按“队伍”建变量，一名一值（跨场天然一致）；每条比赛边是 `!=` 约束；`app/solver.py` 精确 CSP |
-| 上屏前提交画面的对阵和简称，与现用表相符才放行 | `POST /api/register`：严格比对场次双方 id 与两个简称（字段级 problems + expected 回显），不符 `409 REGISTRATION_MISMATCH`，零写入 |
-| 放行并锁定两队简称 | 登记成功同事务置 `matches.registered_at/reg_payload` 与 `team_names.locked=1/locked_at`；求解器对锁定队固定取值，换队不可改 |
-| 临时换队一次调整多场未上屏对阵 | `POST /api/swaps` 的 `changes` 可含多场；目标场任一已登记即 `409 SWAP_TARGET_SCREENED` 整批退回；新对阵 = 旧对阵叠加变更 |
-| 保住锁定简称，使换队前后都参赛的队改名数最少，列出改名队和新简称 | 目标集合 `R = P_old ∩ P_new`；字典序优化 `(R 中改名数, 全表变动数)`；精确分支限界求全局最优；响应 `renamed=[{team_id,team_name,old_short,new_short}]` |
-| 排不出就退回，继续用原对阵和队名表 | 求解失败抛 `InfeasibleError` → `409 SWAP_INFEASIBLE/SETUP_INFEASIBLE`；校验/求解/写入在同一 `BEGIN IMMEDIATE` 事务，异常 ROLLBACK；退回事件留 `swap_rejected` 审计 |
-| 登记与换队同时提交，按各自入账时状态判断 | 每写请求独立连接 + `BEGIN IMMEDIATE` 写锁，SQLite 串行化；后入账事务在锁释放后读到先入账已提交状态；`events.seq` 单调记录入账顺序 |
-| SQLite 保存状态 | 表 `teams/matches/team_names/events/meta`，WAL、外键、`busy_timeout=30s`；文件路径 `DEBATE_DB` |
-| 可启动的 Docker Compose，在 /docs 演示 | `Dockerfile`（python:3.11-slim，钉版依赖，非 root，HEALTHCHECK）+ `docker-compose.yml`（端口 8000、命名卷 `debate-data:/data`、空库自动播种）；`/docs` Swagger + `/redoc` + 首页状态面板 + 5 个演示动作接口 |
-| 收尾核对改动，实测跨场改名和登记撞换队，写明功能/结果/余项 | 本报告；`tests/` 21 用例；`scripts/live_check.py` 真实 uvicorn HTTP 实测，转录 `docs/live_check_transcript.txt` |
+| 已上屏场次可开一次票局，开局填评委席数（3～15） | `POST /api/ballots`：`BallotOpenIn.seats` 用 `ge=3/le=15` 校验（越界 422）；未上屏 `409 MATCH_NOT_SCREENED`；每场只允许一个 `status='open'` 票局，重复开 `409 BALLOT_ALREADY_OPEN`（`app/ballot.py:open_ballot`） |
+| 按票局和席位给场上的一队投票，可改投或撤票 | `POST /api/ballots/{id}/votes` `{seat, team_id}`：`team_id` 必须是开局快照的场上两队之一（否则 `400 TEAM_NOT_ON_STAGE`），席位越界 `400 SEAT_OUT_OF_RANGE`；同席再投即改投（upsert）；`DELETE /api/ballots/{id}/votes/{seat}` 撤票且幂等 |
+| 每席只计当前一票 | `ballots` 表主键 `(session_id, seat)`，`ON CONFLICT DO UPDATE`；计票按席遍历，改投覆盖旧票、撤票删行 |
+| 未交票全算给对手还能领先，才可领稿 | `_tally`：`2 * 得票 > 席位总数` 即锁定（等价“对手+未交票仍少于该队”）；`claim_script` 未锁定返回 `409 WINNER_NOT_LOCKED`，details 回显 `winner_votes/cast/uncast/required_to_lock` |
+| 稿件带编号、对阵和胜方简称 | `scripts` 表：`number`（自增，永不复用）、`match_id`、`home/away_team_id`、`home/away_short`（开局上屏快照）、`winner_team_id`、`winner_short`；`GET /api/scripts/{number}` 回全量 |
+| 重复领取同一份有效稿沿用原号 | `claim_script` 先查 `(session_id, winner_team_id, status='valid')`，命中返回 `reused:true` 和原号，并记 `script_reused` 事件 |
+| 导播可按编号查稿能否播 | `GET /api/scripts/{number}` 返回 `playable`（稿 valid + 票局 open + 当前计票仍锁定该稿胜方）；号码不存在 `404 SCRIPT_NOT_FOUND` |
+| 票数一度不足锁定稿上胜方，旧号作废 | 每次投票/改投/撤票在**同一事务**内调用 `_void_unlocked_scripts`，把不再锁定其胜方的有效稿置 `voided` 并记 `script_voided` 事件；不依赖是否有人查稿 |
+| 后来又能判胜时另发新号 | 作废号不再满足 `status='valid'` 查询，`claim_script` 走 INSERT 拿新自增号；实测旧号 1 → 新号 2 |
+| 领稿和改票并发时按入账顺序判断 | 两者都用 `BEGIN IMMEDIATE` 同一 SQLite 写锁串行化；后入账者在锁内读取已提交计票再判断领稿/作废（`tests/test_ballot_concurrency.py` 真线程赛跑） |
+| 重载或清空赛程后，旧票局停收、旧稿作废 | `setup_competition` / `reset_state` 在同一事务内调用 `ballot.archive_all`：开放票局置 `closed`、有效稿置 `voided`，行保留供按编号查；之后投票/撤票/领稿均 `409 BALLOT_CLOSED` |
+| 用 SQLite 保存票局和稿件 | 表 `ballot_sessions` / `ballots` / `scripts`（`app/db.py` SCHEMA），WAL + 同一 `DEBATE_DB` 文件；跨 uvicorn 重启实测保留 |
+| 沿用 Docker Compose 启动，从 /docs 演示 | `docker-compose.yml` 不变；新路由全部进 OpenAPI（`/docs` 可见），首页 `/` 增加票局投票/领稿按钮与稿件表；`POST /api/demo/ballot` 一键演示 |
+| 完工前核对改动，实测票未收齐时领稿与两次改投之间无人查稿，写明实现/实测/未完成项 | 本节 + 第 3/4 节 + `docs/live_check_transcript.txt` 段落 [5b][5c]；未完成项见第 5 节 |
 
-## 2. 做成的功能
+## 2. 做成的功能（含原有）
 
-1. **受理与初排**：整单提交队伍（≤16，含候补标记，每队 ≤3 简称）与场次；引用完整性、id 唯一、同队不成场等校验；初次排表取确定性最优可行解（偏好报名顺序）。
-2. **现用队名表查询**：`GET /api/table`、`GET /api/state`（含锁定状态、登记时间、事件流）。
-3. **上屏登记**：四项严格相符核验；通过后登记场次并锁定两队简称；同画面重复提交幂等；冲突返回字段级差异与期望值。
-4. **多场换队 + 最小改名**：
-   - 支持一个批次调整任意多场未上屏对阵（含候补上场、重新配对）；
-   - 锁定队简称作为硬约束；
-   - 精确求解最小化“换队前后都参赛队”的改名数，次目标最小化全表变动并保证确定性；
-   - 返回改名队清单（旧→新）、最优值、搜索节点数与新全量快照；
-   - 不可行/目标场已上屏/参数非法均整批退回，原表原样保留，且退回原因进审计事件。
-5. **并发线性化**：SQLite 立即写锁 + 每请求事务，登记/换队赛跑的每种结局都满足线性化不变量（测试与 HTTP 实测双覆盖）。
-6. **持久化与演示**：SQLite 文件 + Docker 命名卷；容器首启自动载入 14 队 11 场内置剧情；`/docs` 可一键播种、跨场换队、两种撞车路径、锁保换队；首页有实时表格。
-7. **可观测**：`events` 审计流（setup/seed/register/swap/swap_rejected/reset + 完整 payload/result + 自增 seq + UTC 时间）。
+1. **队名表**：受理 ≤16 队（含候补）/ 每队 ≤3 简称；跨场同名、同场不重名；精确求解；上屏登记锁定；
+   多场换队最小改名；不可行整批退回；登记/换队按入账状态线性化（沿用基线，测试继续通过）。
+2. **票局**：仅已上屏场次、每场一个开放票局、席位 3..15；开局快照场上对阵与上屏简称
+   （即使之后赛程表被改动，票局仍按开局画面计票与出稿）。
+3. **投票**：按席位投票/改投/撤票；每席一票；场上队伍校验；撤空席幂等。
+4. **锁定胜方**：`2*票 > 席`；计票实时回显 `home_votes/away_votes/cast/uncast/locked_winner_team_id`。
+5. **口播稿**：编号单调递增且不复用；同票局同胜方有效稿沿用原号；稿件含对阵与胜方简称快照。
+6. **自动作废**：改投、撤票在同一事务里复算并作废不再锁定的稿件；事件流记录 `script_voided`。
+7. **按号查稿**：`GET /api/scripts/{number}` 的 `playable` 直接回答导播“能否口播”。
+8. **归档**：重载/清空时关闭票局、作废稿件，并返回 `ballot_archive` 计数；旧号仍可查（显示停收/作废原因）。
+9. **审计**：新增事件 `ballot_open / ballot_vote / ballot_withdraw / script_issued / script_reused / script_voided`，沿用自增 `seq`。
 
-## 3. 算法与关键剧情（已被实测锁定）
+## 3. 关键实现点
 
-求解器不是贪心：16 变量 × 每域 ≤3 值，位掩码表示值域，`!=` 边做单值传播至不动点，
-MRV + 度优先选变量，值序优先沿用现用简称，分支限界按 `(主改名数, 全表变动数)` 剪枝，
-返回全局最优。40 个随机小实例与 `itertools.product` 暴力枚举比对最优值全部一致。
-
-内置剧情故意构造了**跨场连锁**（见 `app/seed.py`）：
-
-- `t_xf1 星火一队`、`t_xf2 星火二队` 首选简称都是“星火”，初始不同场 → 旧表允许同简称；
-- 换队批次把 m7 改为 `t_xf1 vs t_xf2`，旧表下 m7 双双“星火”；
-- 贪心改 `t_xf2` 第二简称“燎原”会与 m11 对手 `t_yh`（首选“燎原”）撞名；
-  改 `t_xf1` 的“燧光/星”分别在 m9 撞 `t_zf=燧光`、m10 撞 `t_lx=星`；
-- 全局唯一的“仅改 1 个保留队”最优解：**`t_xf2：星火 → 火`**；
-  新简称“火”同时用于 m7（星火 vs 火）和 m11（火 vs 燎原），体现同队跨场同名。
-- 求解仅探索 76 个搜索节点（初始排表 42）。
+- **锁定判定**：未交票 = 席位总数 − 已投席数（撤掉的席也算未交）；“全算给对手仍领先”
+  化简为 `得票 > 对手票 + 未交票` ⇔ `2*得票 > 席位总数`。5 席需 3 票，3 席需 2 票，15 席需 8 票。
+- **作废时机**：每次写票事务内立即执行，不放在读路径；因此“两次改投之间无人查稿”时旧稿已落库为
+  `voided`，事后查稿看到的就是作废状态（实测段落 [5b] 相应用例）。
+- **编号不复用**：`scripts.number` 是 `INTEGER PRIMARY KEY AUTOINCREMENT`；作废行保留，
+  新胜方领稿必得更大编号；同一有效稿重复领则命中 `status='valid'` 原行返回 `reused:true`。
+- **并发**：领稿与改票都走 `BEGIN IMMEDIATE`，`busy_timeout=30s`；抢到锁的一方先入账，
+  另一方在锁内读到已提交计票再做判断。`events.seq` 即入账顺序，可用于核验。
 
 ## 4. 实测结果（本环境真实执行）
 
-环境：Python 3.11.2，依赖按 `requirements.txt` 钉版安装（fastapi 0.115.6 / pydantic 2.10.4 /
-uvicorn 0.34.0 / httpx 0.28.1）；工作区 `/workspace`。
+环境：Python 3.11.2；依赖按 `requirements.txt` 钉版（fastapi 0.115.6 / pydantic 2.10.4 /
+uvicorn 0.34.0 / httpx 0.28.1）。
 
 ### 4.1 自动化测试 `pytest -q`
 
 ```
-21 passed, 1 warning in 0.75s
+38 passed, 1 warning in 2.72s
 ```
 
-覆盖：求解器约束/最优性/锁定/不可行/40 例暴力比对（`tests/test_solver.py`，8 例）；
-API 全流程与各类 4xx/409、回滚、幂等、持久化（`tests/test_api.py`，11 例）；
-真线程并发（`tests/test_concurrency.py`，2 例）。
-
-并发赛跑（服务层真线程 + 同一 SQLite 文件，10 轮，屏障同时提交登记与 m1 换队）：
-
-```
-[race] register-first=4, swap-first=6
-2 passed
-```
-
-- 登记先入账 4 轮：登记成功并锁 `t_qf/t_my`；换队得 `409 SWAP_TARGET_SCREENED`，m1 不变；
-- 换队先入账 6 轮：换队成功（m1 → `t_qf/t_bh`）；旧画面登记得 `409 REGISTRATION_MISMATCH`；
-- 每轮逐一对账最终状态与事件流，全部满足线性化不变量；另测 4 个相同登记并发：
-  1 个成功 + 3 个幂等，最终 m1 已登记且仅锁 qf/my。
+新增覆盖（`tests/test_ballot.py` 12 例、`tests/test_ballot_concurrency.py` 4 例）：
+未上屏开局 409 / 席位越界 422、每席仅当前一票与改投撤票、锁定阈值（5 席 3 票）、
+未锁定领稿 409、重复领取沿用原号、改投作废旧稿、撤票作废旧稿、场外球队 400、
+重载/清空归档与旧号可查、新胜方另发新号、3/15 席边界、**票未收齐时领稿**、
+**两次改投之间无人查稿旧稿已作废**、**两席并发改投翻盘不留可播旧稿**、
+**领稿与投票并发按入账顺序**、**重载失败整事务回滚（票局保持开放、票数不丢）**。
+另修正一处基线遗留缺陷（`SETUP_INFEASIBLE` 路径误用不存在的 `InfeasibleError.message`，
+导致 500 而非 409），并加回归用例 `test_infeasible_setup_returns_409_and_rolls_back`；
+原有 21 例（求解器/API/并发）全部继续通过。
 
 ### 4.2 HTTP 端到端实测 `python scripts/live_check.py`
 
-脚本以与 Dockerfile 相同的命令 `python -m uvicorn app.main:app --host 127.0.0.1 --port <随机端口>`
-启动真实服务（独立临时 SQLite，`AUTO_SEED=0`），跑完 8 个段落，**退出码 0，全部断言 PASS**；
-完整转录：`docs/live_check_transcript.txt`，服务日志 `docs/uvicorn_live.log`（运行时生成，无 ERROR/Traceback）。
-
-关键实测输出（摘录）：
+真实 uvicorn（Dockerfile 同一启动命令，独立临时 SQLite，`AUTO_SEED=0`），**退出码 0，
+66 项断言全部 PASS**；完整转录 `docs/live_check_transcript.txt`。新增段落关键输出：
 
 ```
-[2] POST /api/demo/cross-swap -> HTTP 200
-  renamed = [{"team_id":"t_xf2","team_name":"星火二队","old_short":"星火","new_short":"火"}]
-  renamed_count=1 optimal_renamed_retained=1 explored_nodes=76 event_seq=2
-  [PASS] 改名清单恰为 t_xf2 星火→火
-  [PASS] m7 画面 ('星火','火') 符合跨场结果 ('星火','火')
-  [PASS] m11 画面 ('火','燎原') 符合跨场结果 ('火','燎原')
-  [PASS] 全部 11 场同场不重名
+[5b] 票局（重载 canonical）：登记 m1 -> 开 5 席票局
+  [PASS] 开局时 5 席未交票且无锁定胜方
+投 3 票给清风（5 席中仍有 2 席未交）
+计票: 清风=3 明月=0 未交=2 锁定=t_qf
+  [PASS] 票未收齐（未交 2 席）但清风已锁定
+票未收齐时领稿 -> HTTP 200 number=1
+  [PASS] 票未收齐时仍可领稿（对手拿完剩余票也落后）
+按编号查稿 1: status=valid playable=True 对阵=清风 vs 明月 胜方=清风
+  [PASS] 重复领取同一稿沿用原号
+两次改投（seat1、seat2 清风->明月），期间不查稿
+  [PASS] 第一次改投后旧稿作废
+  [PASS] 第二次改投 200
+改投后首次查旧稿 1: status=voided playable=False voided_reason=改投后票数不足以锁定该稿胜方
+  [PASS] 无人查稿期间旧稿已在改投事务内作废
+  [PASS] 查旧稿本身不应再改变其状态
+再投第3、4席给明月 -> 明月锁定 -> 另发新号
+  [PASS] 明月锁定后领到新号且不复用作废旧号
+撤票：撤掉明月两席 -> 剩 2 票不再锁定 -> 新稿也应作废
+  [PASS] 第二次撤票后稿件作废
+补回明月两席重新锁定 -> 再领一份有效稿
+  [PASS] 重新判胜后另发新号（仍不复用旧号）
 
-[3] 顺序碰撞 A（登记先）：登记 m1 -> 200 锁定 [t_qf,t_my]
-    race-swap -> 409 SWAP_TARGET_SCREENED（已上屏场次，整批退回）
-    [PASS] 退回后 m1 原对阵不变且仍已上屏
-    lock-preserve-swap(m5: qf vs 青鸾) -> 200 renamed=[]
-    [PASS] 清风锁定简称仍为「清风」；m1/m5 跨场同为清风；m5 显示 清风 vs 青鸾
-
-[4] 顺序碰撞 B（换队先）：race-swap -> 200（m1 = 清风 vs 白虎）
-    旧画面登记 -> 409 REGISTRATION_MISMATCH（details.expected 回显 qf/bh、清风/白虎）
-    按新表重提 -> 200，锁定 {t_qf,t_bh}
-
-[5] 排不出：infeasible 种子 + 把单简称同为「同阈」的 t_y/t_z 配成 m2
-    -> 409 SWAP_INFEASIBLE
-    [PASS] 退回后原对阵完全不变 / 原队名表完全不变；events 留 swap_rejected
-
-[6] 重启 uvicorn（同一 DB 文件、新端口）：
-    [PASS] 状态仍在（t_y/t_z=同阈）；[PASS] 审计事件跨重启保留
-
-[7] HTTP 并发赛跑 8 轮（屏障 + 每线程独立 httpx 客户端；存档转录为最终一次运行）：
-    轮1、轮4：register=200 / swap=409 SWAP_TARGET_SCREENED（登记先，2 轮）
-    轮2/3/5/6/7/8：register=409 REGISTRATION_MISMATCH / swap=200（换队先，6 轮）
-    并发赛跑入账顺序分布: {'register_first': 2, 'swap_first': 6}
-    [PASS] 8 轮全部满足线性化不变量
-    （同一会话此前一次 HTTP 运行分布为 6:2；服务层 10 轮真线程测试为 4:6——
-      先后比例随调度波动，但每轮结局都符合“后入账者按入账时状态判断”的不变量）
-[8] /api/events 可见 seed/register/swap_rejected 与自增 seq
-实测完成：全部断言通过（40 项 PASS，退出码 0）
+[5c] 重载赛程 -> 旧票局停收、旧稿作废
+重载归档: {'closed_sessions': 1, 'voided_scripts': 1}
+  [PASS] 旧票局停收 409 BALLOT_CLOSED
+  [PASS] 重载后旧稿编号仍可查且不可播
+  [PASS] 重载后旧票局状态为 closed（新赛程可另开）
 ```
 
-另核验：`/openapi.json` 200，12 个路径全部注册；`/docs` 200 且引用 openapi；
-`python -m compileall app scripts tests` 通过；`docker-compose.yml` 经 YAML 解析合法。
+原有段落 [0]–[8]（跨场改名、两种撞车顺序、排不出退回、重启持久化、
+8 轮 HTTP 并发赛跑）继续全部 PASS；本轮并发分布 `register_first: 2, swap_first: 6`。
 
-## 5. 改动清单（相对基线 `deac82b`，工作区新增，尚未 commit）
+另核验：`python -m compileall app scripts tests` 通过；`/openapi.json` 含新增 9 个票局/稿件路径；
+`/docs` 200。
 
+## 5. 余项与已知限制
+
+1. **未在本机实际 `docker compose up`**：该沙箱无 docker/podman 运行时、无 docker.sock。
+   已用与 Dockerfile 相同的依赖钉版和同一 `python -m uvicorn app.main:app` 命令完成全部 HTTP 实测；
+   Compose YAML 未改（新增路由无需改 Compose）。在有 Docker 的环境执行
+   `docker compose up --build -d` 后从 `/docs` 走第三节路径即可做镜像级确认
+   （`pip install` 需可访问 PyPI）。
+2. **票局与赛程的关系**：票局只允许在**已上屏**场次开局；若该场已被登记后又有换队尝试，
+   会因已上屏被拒（沿用基线），所以票局对阵快照不会漂移。重载/清空后旧票局停收，
+   新赛程需重新登记后再开新票局（同一场次可再开，旧局保持 closed 可查）。
+3. **同票局多胜方历史稿**：改投导致胜方翻转时，旧稿作废后可为新胜方领新稿；
+   `GET /api/scripts?session_id=` 会同时列出具历史（`playable` 仅对当前锁定胜方的有效稿为 true）。
+   未实现“人工强制宣布胜方”或平票裁决——题面要求是“未交票全算对手仍领先才可领稿”，
+   故平票/未锁定一律拒绝领稿。
+4. **单赛事单进程**：SQLite + `BEGIN IMMEDIATE` 保证并发正确性；多 worker 共享同一 SQLite
+   仍会串行写，建议 `--workers 1` 或换 Postgres（沿用基线说明）。
+5. **未提交 git**：题目未要求 commit，改动保留在工作区；如需我可按分支提交并附署名。
+6. **并发先后分布受调度影响**：产品保证“按入账顺序自洽”，而非固定方向；两种顺序的结果
+   分别由确定性 API 测试与并发赛跑覆盖（`test_claim_race_with_flipping_vote_obeys_commit_order`）。
+
+## 6. 改动清单（本机工作区，相对基线）
+
+新增：
 ```
-Dockerfile                  容器镜像（python:3.11-slim、钉版依赖、nobody、HEALTHCHECK、CMD uvicorn）
-docker-compose.yml          Compose：8000 端口、DEBATE_DB=/data/debate.db、命名卷、AUTO_SEED=1
-requirements.txt            fastapi/uvicorn/pydantic/httpx 钉版
-.dockerignore .gitignore    构建/仓库忽略（缓存、data、db、日志等）
-README.md                   启动、/docs 演示路径、API 与并发模型说明
-REPORT.md                   本报告
-app/config.py               环境配置与上限
-app/db.py                   SQLite schema/连接/写事务
-app/models.py               Pydantic 模型与校验
-app/solver.py               精确 CSP 求解 + 最小改名优化
-app/seed.py                 内置剧情与各演示批次
-app/service.py              事务业务层与审计
-app/main.py                 FastAPI 路由/异常处理/首页/lifespan 播种
-scripts/live_check.py        HTTP 端到端实测脚本
-docs/live_check_transcript.txt  实测完整转录（证据）
-tests/conftest.py tests/test_solver.py tests/test_api.py tests/test_concurrency.py
+app/ballot.py             票局/稿件业务层（开局、投票、撤票、锁定、领稿、作废、归档）
+app/errors.py             ApiError 独立模块（避免 service/ballot 循环导入）
+tests/test_ballot.py      票局与稿件 API 测试（12 例）
+tests/test_ballot_concurrency.py  票局并发（4 例）
+```
+修改：
+```
+app/db.py                 SCHEMA 增加 ballot_sessions/ballots/scripts 及索引
+app/models.py             增加 BallotOpenIn / VoteIn / ScriptClaimIn / DemoBallotIn
+app/service.py            ApiError 改从 errors 导入；setup/reset 事务内调用 ballot.archive_all；
+                          修正 SETUP_INFEASIBLE 误用 e.message（500 -> 409）
+app/main.py               新增票局/稿件路由与 /api/demo/ballot；首页票局面板；版本 1.1.0
+scripts/live_check.py     新增 [5b] 票局/[5c] 重载归档；PYTHONPATH 改为追加（兼容外部依赖路径）
+README.md                 需求、/docs 演示路径、API 表、并发模型、目录更新
+docs/live_check_transcript.txt   最新一次实测转录（66 PASS / 0 FAIL）
+REPORT.md                 本报告
 ```
 
-`git status` 中上述均为未跟踪新文件（`.gitignore` 已排除 `__pycache__/`、`.pytest_cache/`、`data/*.db`）。
-
-## 6. 余项与已知限制
-
-1. **未在本机实际 `docker compose up`**：该沙箱无 docker/podman/nerdctl 等运行时、
-   无 `/var/run/docker.sock`、当前用户无免密 sudo，无法构建/启动镜像。
-   已做的等价验证：宿主机 Python 3.11.2 + 与 `requirements.txt` 一致的钉版依赖，
-   用 Dockerfile 中同一 uvicorn 启动命令完成全部 HTTP 实测；Compose YAML 已解析校验。
-   在有 Docker 的环境执行 `docker compose up --build` 即可做最终镜像级确认
-   （镜像内 `pip install` 需要可访问 PyPI 或镜像源）。
-2. 服务定位为单赛事导播工具：单 SQLite 文件、单进程 uvicorn；已用 WAL + IMMEDIATE
-   事务保证并发正确性，未做多实例/多 worker 共享同一 SQLite 的部署建议（多 worker 下
-   SQLite 写锁仍串行，但建议 `uvicorn --workers 1` 或换 Postgres；Compose 当前未开多 worker）。
-3. 鉴权/多用户/操作权限未在原题范围内，未实现；`/api/demo/*` 含重置/播种动作，
-   生产部署应关闭 `AUTO_SEED` 并按需加网关鉴权（演示镜像默认开启仅为 /docs 即开即用）。
-4. 比赛场次数只设了宽松上限 1000；队伍数严格 ≤16 是核心规模，求解器针对 16×3 设计，
-   随机暴力比对与剧情实测性能均为毫秒级（搜索节点 < 数百）；若未来放开队伍数需换更强求解器。
-5. 并发赛跑的**先后分布受调度影响**（服务层 10 轮为 4:6；两次 HTTP 8 轮实测分别为 6:2 与存档的 2:6），
-   产品保证的是“无论谁先入账，结果都按入账时状态正确且不变量成立”，而非固定某一方获胜；
-   两种顺序的确定性路径已分别由 API 测试与实测段落 [3]/[4] 顺序覆盖。
-6. 题目未要求提交 git commit，故改动保留在工作区未提交；如需我可按分支提交并附 Co-Authored-By 署名。
+`git status` 显示原文件为“已暂存删除 + 未跟踪”状态（基线快照的暂存差异），
+本报告与 README 以当前工作区内容为准。

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """端到端实测：启动真实 uvicorn（与 Dockerfile 同一启动命令），
 走 HTTP 实测：跨场改名最优、上屏登记撞换队（顺序两种 + 并发赛跑）、
-排不出退回、SQLite 跨重启持久化。
+排不出退回、SQLite 跨重启持久化，以及票局/口播稿：
+票未收齐时领稿、两次改投之间无人查稿导致旧稿作废、重载归档。
 
 用法：
     python scripts/live_check.py
@@ -56,7 +57,9 @@ def start_server(db_path: Path, port: int) -> subprocess.Popen:
     env = os.environ.copy()
     env["DEBATE_DB"] = str(db_path)
     env["AUTO_SEED"] = "0"
-    env["PYTHONPATH"] = str(ROOT)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(ROOT)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
+    )
     log_f = open(log_path, "wb")  # 进程日志句柄，随脚本退出释放
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app",
@@ -253,6 +256,103 @@ def run() -> int:
             check("退回后原对阵完全不变", same_matches)
             check("退回后原队名表完全不变", same_names)
 
+            # 5b. 票局：票未收齐时领稿 + 两次改投之间无人查稿 -> 旧稿作废
+            log("\n[5b] 票局（重载 canonical）：登记 m1 -> 开 5 席票局")
+            cli.post("/api/demo/seed", json={})
+            tbl = cli.get("/api/table").json()
+            r = cli.post("/api/register", json=m1_payload(tbl))
+            check("m1 上屏登记放行", r.status_code == 200, r.text[:200])
+            r = cli.post("/api/ballots", json={"match_id": "m1", "seats": 5})
+            log(f"开票局 -> HTTP {r.status_code} "
+                f"session_id={r.json().get('session', {}).get('session_id')}")
+            check("开票局 200", r.status_code == 200, r.text[:300])
+            sid = r.json()["session"]["session_id"]
+            check("开局时 5 席未交票且无锁定胜方",
+                  r.json()["session"]["tally"]["uncast"] == 5
+                  and r.json()["session"]["tally"]["locked_winner_team_id"] is None)
+
+            log("投 3 票给清风（5 席中仍有 2 席未交）")
+            for seat in (1, 2, 3):
+                rr = cli.post(f"/api/ballots/{sid}/votes",
+                              json={"seat": seat, "team_id": "t_qf"})
+                check(f"第{seat}席投票 200", rr.status_code == 200, rr.text[:200])
+            sess = cli.get(f"/api/ballots/{sid}").json()
+            log(f"计票: 清风={sess['tally']['home_votes']} 明月={sess['tally']['away_votes']} "
+                f"未交={sess['tally']['uncast']} 锁定={sess['tally']['locked_winner_team_id']}")
+            check("票未收齐（未交 2 席）但清风已锁定",
+                  sess["tally"]["uncast"] == 2
+                  and sess["tally"]["locked_winner_team_id"] == "t_qf")
+
+            r = cli.post("/api/scripts", json={"session_id": sid})
+            log(f"票未收齐时领稿 -> HTTP {r.status_code} number={r.json().get('number')}")
+            check("票未收齐时仍可领稿（对手拿完剩余票也落后）",
+                  r.status_code == 200, r.text[:300])
+            n1 = r.json()["number"]
+            s = cli.get(f"/api/scripts/{n1}").json()
+            log(f"按编号查稿 {n1}: status={s['status']} playable={s['playable']} "
+                f"对阵={s['home_short']} vs {s['away_short']} 胜方={s['winner_short']}")
+            check("查稿可播", s["playable"] is True and s["status"] == "valid")
+            r = cli.post("/api/scripts", json={"session_id": sid})
+            check("重复领取同一稿沿用原号", r.status_code == 200
+                  and r.json()["number"] == n1 and r.json()["reused"] is True)
+
+            log("两次改投（seat1、seat2 清风->明月），期间不查稿")
+            rr = cli.post(f"/api/ballots/{sid}/votes", json={"seat": 1, "team_id": "t_my"})
+            check("第一次改投后旧稿作废", rr.json().get("voided_scripts") == [n1],
+                  json.dumps(rr.json().get("voided_scripts"), ensure_ascii=False))
+            rr = cli.post(f"/api/ballots/{sid}/votes", json={"seat": 2, "team_id": "t_my"})
+            check("第二次改投 200", rr.status_code == 200, rr.text[:200])
+            s = cli.get(f"/api/scripts/{n1}").json()
+            log(f"改投后首次查旧稿 {n1}: status={s['status']} playable={s['playable']} "
+                f"voided_reason={s.get('voided_reason')}")
+            check("无人查稿期间旧稿已在改投事务内作废",
+                  s["status"] == "voided" and s["playable"] is False)
+            check("查旧稿本身不应再改变其状态", s["status"] == "voided")
+
+            log("再投第3、4席给明月 -> 明月锁定 -> 另发新号")
+            cli.post(f"/api/ballots/{sid}/votes", json={"seat": 3, "team_id": "t_my"})
+            cli.post(f"/api/ballots/{sid}/votes", json={"seat": 4, "team_id": "t_my"})
+            r = cli.post("/api/scripts", json={"session_id": sid})
+            check("明月锁定后领到新号且不复用作废旧号",
+                  r.status_code == 200 and r.json()["number"] > n1
+                  and r.json()["number"] != n1, r.text[:300])
+            n2 = r.json()["number"]
+            s2 = cli.get(f"/api/scripts/{n2}").json()
+            check("新稿可播且胜方为明月",
+                  s2["playable"] is True and s2["winner_short"] == "明月", json.dumps(s2)[:300])
+
+            log("撤票：撤掉明月两席 -> 剩 2 票不再锁定 -> 新稿也应作废")
+            rr = cli.delete(f"/api/ballots/{sid}/votes/4")
+            check("第一次撤票成功", rr.status_code == 200 and rr.json()["withdrawn"] is True)
+            rr = cli.delete(f"/api/ballots/{sid}/votes/3")
+            check("第二次撤票后稿件作废", rr.json().get("voided_scripts") == [n2],
+                  json.dumps(rr.json().get("voided_scripts"), ensure_ascii=False))
+            check("撤票后稿件不可播", cli.get(f"/api/scripts/{n2}").json()["playable"] is False)
+
+            log("补回明月两席重新锁定 -> 再领一份有效稿（供重载作废验证）")
+            cli.post(f"/api/ballots/{sid}/votes", json={"seat": 3, "team_id": "t_my"})
+            cli.post(f"/api/ballots/{sid}/votes", json={"seat": 4, "team_id": "t_my"})
+            r = cli.post("/api/scripts", json={"session_id": sid})
+            n3 = r.json().get("number")
+            check("重新判胜后另发新号（仍不复用旧号）",
+                  r.status_code == 200 and n3 not in (n1, n2), r.text[:300])
+            check("重载前新稿可播", cli.get(f"/api/scripts/{n3}").json()["playable"] is True)
+
+            log("\n[5c] 重载赛程 -> 旧票局停收、旧稿作废")
+            archived = cli.post("/api/demo/seed", json={}).json().get("ballot_archive")
+            log(f"重载归档: {archived}")
+            check("重载关闭 1 个开放票局并作废 1 份有效稿",
+                  archived == {"closed_sessions": 1, "voided_scripts": 1}, json.dumps(archived))
+            rr = cli.post(f"/api/ballots/{sid}/votes", json={"seat": 5, "team_id": "t_qf"})
+            err = rr.json().get("error", {})
+            check("旧票局停收 409 BALLOT_CLOSED",
+                  rr.status_code == 409 and err.get("code") == "BALLOT_CLOSED")
+            s1 = cli.get(f"/api/scripts/{n3}").json()
+            check("重载后旧稿编号仍可查且不可播",
+                  s1["status"] == "voided" and s1["playable"] is False)
+            check("重载后旧票局状态为 closed（新赛程可另开）",
+                  cli.get(f"/api/ballots/{sid}").json()["status"] == "closed")
+
         # 6. 持久化：重启进程，同一 SQLite 文件（换新端口避免 TIME_WAIT）
         log("\n[6] SQLite 持久化：重启 uvicorn（同一 DB 文件）")
         stop_server(proc)
@@ -262,10 +362,13 @@ def run() -> int:
         with httpx.Client(base_url=base2, timeout=30) as cli:
             st = cli.get("/api/state").json()
             names = {t["team_id"]: t["short"] for t in st["teams"]}
-            check("重启后 infeasible 演示赛状态仍在（t_y/t_z=同阈）",
-                  names.get("t_y") == "同阈" and names.get("t_z") == "同阈")
+            check("重启后 canonical 赛程状态仍在（t_xf2=星火）",
+                  names.get("t_xf2") == "星火")
+            check("重启后重载留下的 closed 票局仍在",
+                  all(s["status"] == "closed" for s in
+                      cli.get("/api/ballots").json()["sessions"]))
             ev = cli.get("/api/events").json()["events"]
-            check("审计事件跨重启保留", any(e["type"] == "swap_rejected" for e in ev))
+            check("审计事件跨重启保留", any(e["type"] == "seed" for e in ev))
 
             # 7. HTTP 并发赛跑（真实多线程 + 同一服务）
             log("\n[7] 并发赛跑：8 轮，每轮种子后用屏障同时提交 登记(m1旧画面) 与 m1换队")

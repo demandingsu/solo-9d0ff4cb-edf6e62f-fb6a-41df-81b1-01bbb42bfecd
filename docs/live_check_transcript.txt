@@ -1,10 +1,10 @@
 ==============================================================================
 辩论赛导播队名表 · 端到端实测
-项目根: /workspace  Python: /tmp/debate-venv/bin/python
-DB: /tmp/debate-live-qyred462/live.db  Base: http://127.0.0.1:46153
+项目根: /workspace  Python: /usr/bin/python3
+DB: /tmp/debate-live-i9t4geag/live.db  Base: http://127.0.0.1:39751
 ==============================================================================
 
-[0] GET /healthz -> 200 {'status': 'ok', 'db': '/tmp/debate-live-qyred462/live.db', 'auto_seed': False}
+[0] GET /healthz -> 200 {'status': 'ok', 'db': '/tmp/debate-live-i9t4geag/live.db', 'auto_seed': False}
   [PASS] healthz ok
   [PASS] /docs 可访问
 
@@ -59,7 +59,7 @@ HTTP 200
   [PASS] 每队现用简称均在报名简称内
 
 [3] 顺序碰撞 A：全新种子 -> 先上屏登记 m1 -> 再提交 m1 换队
-登记 m1(正确画面) -> HTTP 200: [{"team_id": "t_qf", "short": "清风", "locked_at": "2026-12-07T09:27:23+00:00"}, {"team_id": "t_my", "short": "明月", "locked_at": "2026-12-07T09:27:23+00:00"}]
+登记 m1(正确画面) -> HTTP 200: [{"team_id": "t_qf", "short": "清风", "locked_at": "2026-12-07T18:44:33+00:00"}, {"team_id": "t_my", "short": "明月", "locked_at": "2026-12-07T18:44:33+00:00"}]
   [PASS] 登记放行
   [PASS] 锁定 qf/my
 撞车换队 -> HTTP 409 SWAP_TARGET_SCREENED: 换队只能调整未上屏的对阵；以下场次已登记上屏，本批次整体退回，原对阵与队名表不变
@@ -88,8 +88,49 @@ HTTP 200 renamed=[]
   [PASS] 退回后原对阵完全不变
   [PASS] 退回后原队名表完全不变
 
+[5b] 票局（重载 canonical）：登记 m1 -> 开 5 席票局
+  [PASS] m1 上屏登记放行
+开票局 -> HTTP 200 session_id=1
+  [PASS] 开票局 200
+  [PASS] 开局时 5 席未交票且无锁定胜方
+投 3 票给清风（5 席中仍有 2 席未交）
+  [PASS] 第1席投票 200
+  [PASS] 第2席投票 200
+  [PASS] 第3席投票 200
+计票: 清风=3 明月=0 未交=2 锁定=t_qf
+  [PASS] 票未收齐（未交 2 席）但清风已锁定
+票未收齐时领稿 -> HTTP 200 number=1
+  [PASS] 票未收齐时仍可领稿（对手拿完剩余票也落后）
+按编号查稿 1: status=valid playable=True 对阵=清风 vs 明月 胜方=清风
+  [PASS] 查稿可播
+  [PASS] 重复领取同一稿沿用原号
+两次改投（seat1、seat2 清风->明月），期间不查稿
+  [PASS] 第一次改投后旧稿作废
+  [PASS] 第二次改投 200
+改投后首次查旧稿 1: status=voided playable=False voided_reason=改投后票数不足以锁定该稿胜方
+  [PASS] 无人查稿期间旧稿已在改投事务内作废
+  [PASS] 查旧稿本身不应再改变其状态
+再投第3、4席给明月 -> 明月锁定 -> 另发新号
+  [PASS] 明月锁定后领到新号且不复用作废旧号
+  [PASS] 新稿可播且胜方为明月
+撤票：撤掉明月两席 -> 剩 2 票不再锁定 -> 新稿也应作废
+  [PASS] 第一次撤票成功
+  [PASS] 第二次撤票后稿件作废
+  [PASS] 撤票后稿件不可播
+补回明月两席重新锁定 -> 再领一份有效稿（供重载作废验证）
+  [PASS] 重新判胜后另发新号（仍不复用旧号）
+  [PASS] 重载前新稿可播
+
+[5c] 重载赛程 -> 旧票局停收、旧稿作废
+重载归档: {'closed_sessions': 1, 'voided_scripts': 1}
+  [PASS] 重载关闭 1 个开放票局并作废 1 份有效稿
+  [PASS] 旧票局停收 409 BALLOT_CLOSED
+  [PASS] 重载后旧稿编号仍可查且不可播
+  [PASS] 重载后旧票局状态为 closed（新赛程可另开）
+
 [6] SQLite 持久化：重启 uvicorn（同一 DB 文件）
-  [PASS] 重启后 infeasible 演示赛状态仍在（t_y/t_z=同阈）
+  [PASS] 重启后 canonical 赛程状态仍在（t_xf2=星火）
+  [PASS] 重启后重载留下的 closed 票局仍在
   [PASS] 审计事件跨重启保留
 
 [7] 并发赛跑：8 轮，每轮种子后用屏障同时提交 登记(m1旧画面) 与 m1换队
@@ -97,28 +138,29 @@ HTTP 200 renamed=[]
   [PASS] 轮1 登记先入账不变量
   轮2: register={'status': 409, 'code': 'REGISTRATION_MISMATCH'} swap={'status': 200, 'code': 'OK'} | m1=t_qf/t_bh registered=False locked=[]
   [PASS] 轮2 换队先入账不变量
-  轮3: register={'status': 409, 'code': 'REGISTRATION_MISMATCH'} swap={'status': 200, 'code': 'OK'} | m1=t_qf/t_bh registered=False locked=[]
-  [PASS] 轮3 换队先入账不变量
-  轮4: register={'status': 200, 'code': None} swap={'status': 409, 'code': 'SWAP_TARGET_SCREENED'} | m1=t_qf/t_my registered=True locked=['t_my', 't_qf']
-  [PASS] 轮4 登记先入账不变量
-  轮5: register={'status': 409, 'code': 'REGISTRATION_MISMATCH'} swap={'status': 200, 'code': 'OK'} | m1=t_qf/t_bh registered=False locked=[]
-  [PASS] 轮5 换队先入账不变量
-  轮6: register={'status': 409, 'code': 'REGISTRATION_MISMATCH'} swap={'status': 200, 'code': 'OK'} | m1=t_qf/t_bh registered=False locked=[]
-  [PASS] 轮6 换队先入账不变量
+  轮3: register={'status': 200, 'code': None} swap={'status': 409, 'code': 'SWAP_TARGET_SCREENED'} | m1=t_qf/t_my registered=True locked=['t_my', 't_qf']
+  [PASS] 轮3 登记先入账不变量
+  轮4: register={'status': 409, 'code': 'REGISTRATION_MISMATCH'} swap={'status': 200, 'code': 'OK'} | m1=t_qf/t_bh registered=False locked=[]
+  [PASS] 轮4 换队先入账不变量
+  轮5: register={'status': 200, 'code': None} swap={'status': 409, 'code': 'SWAP_TARGET_SCREENED'} | m1=t_qf/t_my registered=True locked=['t_my', 't_qf']
+  [PASS] 轮5 登记先入账不变量
+  轮6: register={'status': 200, 'code': None} swap={'status': 409, 'code': 'SWAP_TARGET_SCREENED'} | m1=t_qf/t_my registered=True locked=['t_my', 't_qf']
+  [PASS] 轮6 登记先入账不变量
   轮7: register={'status': 409, 'code': 'REGISTRATION_MISMATCH'} swap={'status': 200, 'code': 'OK'} | m1=t_qf/t_bh registered=False locked=[]
   [PASS] 轮7 换队先入账不变量
-  轮8: register={'status': 409, 'code': 'REGISTRATION_MISMATCH'} swap={'status': 200, 'code': 'OK'} | m1=t_qf/t_bh registered=False locked=[]
-  [PASS] 轮8 换队先入账不变量
+  轮8: register={'status': 200, 'code': None} swap={'status': 409, 'code': 'SWAP_TARGET_SCREENED'} | m1=t_qf/t_my registered=True locked=['t_my', 't_qf']
+  [PASS] 轮8 登记先入账不变量
 
-并发赛跑入账顺序分布: {'register_first': 2, 'swap_first': 6}
+并发赛跑入账顺序分布: {'register_first': 5, 'swap_first': 3}
   [PASS] 8 轮全部满足线性化不变量
   说明: 两种顺序均由 SQLite BEGIN IMMEDIATE 写锁串行化，
         后入账者按其入账时的已提交状态核验（各自入账时状态判断）。
         两种顺序的强覆盖另见 tests/test_concurrency.py（10 轮真线程，4:6）。
 
 [8] 最近事件流（/api/events，前 10 条）
-  seq=  2 swap             2026-12-07 09:27:26 result={"accepted": true, "changed_matches": ["m1"], "renamed": [], "renamed_count": 0, "optimal_renamed_retained": 0, "secondary_changes": 0, "explored_nodes": 42, "l
-  seq=  1 seed             2026-12-07 09:27:26 result={"table": {"t_qf": "清风", "t_my": "明月", "t_ch": "长河", "t_lx": "星", "t_gc": "古潮", "t_hm": "寒梅", "t_xf1": "星火", "t_xf2": "星火", "t_zf": "燧光", "t_yh": "燎原", "t_xb": 
+  seq=  3 swap_rejected    2026-12-07 18:44:36 result={"code": "SWAP_TARGET_SCREENED", "screened": [{"match_id": "m1", "registered_at": "2026-12-07T18:44:36+00:00"}]}
+  seq=  2 register         2026-12-07 18:44:36 result={"approved": true, "locked_team_ids": ["t_qf", "t_my"]}
+  seq=  1 seed             2026-12-07 18:44:36 result={"table": {"t_qf": "清风", "t_my": "明月", "t_ch": "长河", "t_lx": "星", "t_gc": "古潮", "t_hm": "寒梅", "t_xf1": "星火", "t_xf2": "星火", "t_zf": "燧光", "t_yh": "燎原", "t_xb": 
 
 ==============================================================================
 实测完成：全部断言通过

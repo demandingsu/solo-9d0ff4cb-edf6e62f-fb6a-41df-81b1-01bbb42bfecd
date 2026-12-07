@@ -111,3 +111,35 @@ class ErrorBody(BaseModel):
 
 class SeedIn(BaseModel):
     scenario: Literal["canonical", "infeasible"] = "canonical"
+
+
+# --------------------------------------------------------------------------- #
+# 票局 / 口播稿
+# --------------------------------------------------------------------------- #
+
+class BallotOpenIn(BaseModel):
+    """给一场已上屏的场次开票局。"""
+
+    match_id: str = Field(min_length=1, max_length=64, description="已上屏场次 id，如 m1")
+    seats: int = Field(ge=3, le=15, description="评委席数 3..15")
+
+
+class VoteIn(BaseModel):
+    """某席位投给场上的一队；同一席位再投即改投。"""
+
+    seat: int = Field(ge=1, le=15, description="席位号 1..席位总数")
+    team_id: str = Field(min_length=1, max_length=64, description="只能投给场上两队之一")
+
+
+class ScriptClaimIn(BaseModel):
+    """领取口播稿。winner_team_id 可省略（由当前唯一锁定胜方推断）。"""
+
+    session_id: int = Field(ge=1)
+    winner_team_id: str | None = Field(
+        default=None, min_length=1, max_length=64,
+        description="希望口播的胜方；省略则取当前唯一可锁定胜方",
+    )
+
+
+class DemoBallotIn(BaseModel):
+    seats: int = Field(default=5, ge=3, le=15, description="演示票局的评委席数")

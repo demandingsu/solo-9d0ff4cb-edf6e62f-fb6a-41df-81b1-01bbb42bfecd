@@ -11,9 +11,11 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import ValidationError
 
-from . import db, seed, service
+from . import ballot, db, seed, service
 from .config import AUTO_SEED, DB_PATH
-from .models import RegisterIn, SeedIn, SetupIn, SwapIn
+from .errors import ApiError
+from .models import (BallotOpenIn, DemoBallotIn, RegisterIn, ScriptClaimIn, SeedIn,
+                     SetupIn, SwapIn, VoteIn)
 
 
 @asynccontextmanager
@@ -37,15 +39,18 @@ app = FastAPI(
         "接收对阵与至多 16 支队伍（含候补，每队至多 3 个简称），排出跨场一致、"
         "同场不重名的队名表；上屏登记核验相符后锁定两队简称；临时换队可一次调整"
         "多场未上屏对阵，在保住锁定简称前提下最小化保留队改名数，排不出则整体退回。"
-        "状态持久化于 SQLite，写事务以 BEGIN IMMEDIATE 线性化登记/换队并发。"
+        "已上屏场次可开票局（3..15 席），按票局与席位计票，每席只计当前一票，"
+        "能锁定胜方时领取带编号的口播稿并按编号查能否口播；票数不足时旧稿自动作废，"
+        "重载/清空赛程后旧票局停收、旧稿作废。"
+        "状态持久化于 SQLite，写事务以 BEGIN IMMEDIATE 线性化并发请求。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
 
-@app.exception_handler(service.ApiError)
-async def api_error_handler(request: Request, exc: service.ApiError):
+@app.exception_handler(ApiError)
+async def api_error_handler(request: Request, exc: ApiError):
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}},
@@ -111,6 +116,67 @@ def register(payload: RegisterIn):
 @app.post("/api/swaps", tags=["临时换队"], summary="一次调整多场未上屏对阵；最小化保留队改名并返回改名清单")
 def swap(payload: SwapIn):
     return service.apply_swap(payload, db_path=DB_PATH)
+
+
+# ---- 票局与口播稿 ----
+
+@app.post("/api/ballots", tags=["票局"], summary="给一场已上屏场次开票局（席位 3..15）")
+def open_ballot(payload: BallotOpenIn):
+    return ballot.open_ballot(payload, db_path=DB_PATH)
+
+
+@app.get("/api/ballots", tags=["票局"], summary="列出票局（可按 status=open/closed 过滤）")
+def list_ballots(status: str | None = None):
+    return ballot.list_sessions(db_path=DB_PATH, status=status)
+
+
+@app.get("/api/ballots/{session_id}", tags=["票局"], summary="查看某票局计票、锁定胜方与稿件")
+def get_ballot(session_id: int):
+    return ballot.get_session(session_id, db_path=DB_PATH)
+
+
+@app.post("/api/ballots/{session_id}/votes", tags=["票局"], summary="按席位投票（再投即改投）")
+def cast_vote(session_id: int, payload: VoteIn):
+    return ballot.cast_vote(session_id, payload, db_path=DB_PATH)
+
+
+@app.delete("/api/ballots/{session_id}/votes/{seat}", tags=["票局"], summary="撤掉某席位当前票")
+def withdraw_vote(session_id: int, seat: int):
+    return ballot.withdraw_vote(session_id, seat, db_path=DB_PATH)
+
+
+@app.post("/api/scripts", tags=["口播稿"], summary="票数能锁定胜方时领取口播稿（同稿沿用原号）")
+def claim_script(payload: ScriptClaimIn):
+    return ballot.claim_script(payload, db_path=DB_PATH)
+
+
+@app.get("/api/scripts", tags=["口播稿"], summary="列出全部口播稿及其编号/状态")
+def list_scripts(session_id: int | None = None):
+    return ballot.list_scripts(db_path=DB_PATH, session_id=session_id)
+
+
+@app.get("/api/scripts/{number}", tags=["口播稿"], summary="按编号查稿能否播（playable）")
+def get_script(number: int):
+    return ballot.get_script(number, db_path=DB_PATH)
+
+
+@app.post("/api/demo/ballot", tags=["演示"], summary="一键演示：登记 m1 后开 5 席票局")
+def demo_ballot(body: DemoBallotIn | None = None):
+    seats = body.seats if body else 5
+    if not service.get_state(db_path=DB_PATH)["matches"]:
+        service.seed_canonical(DB_PATH)
+    table = service.get_state(db_path=DB_PATH)
+    m1 = next((m for m in table["matches"] if m["match_id"] == "m1"), None)
+    if m1 is None:
+        raise ApiError(404, "MATCH_NOT_FOUND", "演示赛程中没有 m1")
+    if not m1["registered"]:
+        service.register_match(
+            {"match_id": "m1", "home_team_id": m1["home_team_id"],
+             "away_team_id": m1["away_team_id"],
+             "home_short": m1["home_short"], "away_short": m1["away_short"]},
+            db_path=DB_PATH,
+        )
+    return ballot.open_ballot({"match_id": "m1", "seats": seats}, db_path=DB_PATH)
 
 
 # ---- /docs 演示一键动作（等价于用固定剧情调用上面的通用接口） ----
@@ -180,8 +246,14 @@ _INDEX_HTML = """<!doctype html>
   <p>
     <button onclick="act('/api/demo/seed','POST')">① 载入演示赛程</button>
     <button onclick="act('/api/demo/cross-swap','POST')">② 跨场换队改名</button>
+    <button class="sec" onclick="ballotDemo()">③ 登记 m1 并开 5 席票局</button>
     <button class="sec" onclick="load()">刷新</button>
   </p>
+  <h3>票局与口播稿</h3>
+  <div id="ballot-hint">点「③」后可用 /docs 或下方按钮投票、领稿；稿件编号与能否播见下表。</div>
+  <p id="ballot-actions"></p>
+  <table><thead><tr><th>编号</th><th>票局</th><th>对阵</th><th>胜方</th><th>状态</th><th>可播</th><th>作废原因</th></tr></thead>
+  <tbody id="scripts"></tbody></table>
   <h3>现用对阵与画面简称</h3>
   <table><thead><tr><th>场次</th><th>主队</th><th>画面简称</th><th></th><th>画面简称</th><th>客队</th><th>上屏</th></tr></thead>
   <tbody id="rows"></tbody></table>
@@ -206,6 +278,50 @@ async function load(){
     <td>${t.aliases.join(' / ')}</td><td><b>${t.short??'—'}</b></td>
     <td class="${t.locked?'lock':''}">${t.locked?'🔒 '+ (t.locked_at??''):''}</td></tr>`).join('');
   document.getElementById('events').textContent = JSON.stringify(s.events.slice(0,12), null, 2);
+  const bs = await (await fetch('/api/ballots')).json();
+  const open = bs.sessions.find(x=>x.status==='open');
+  const scripts = await (await fetch('/api/scripts')).json();
+  document.getElementById('scripts').innerHTML = scripts.scripts.length
+    ? scripts.scripts.map(sc=>`<tr>
+        <td>${sc.number}</td><td>${sc.session_id}</td>
+        <td>${sc.home_short} vs ${sc.away_short}</td><td><b>${sc.winner_short}</b></td>
+        <td>${sc.status}</td>
+        <td class="${sc.playable?'ok':'bad'}">${sc.playable?'可播':'不可播'}</td>
+        <td>${sc.voided_reason??''}</td></tr>`).join('')
+    : '<tr><td colspan="7">暂无口播稿</td></tr>';
+  if (open) {
+    const t = open.tally;
+    document.getElementById('ballot-hint').textContent =
+      `票局 #${open.session_id}（${open.match_id}）${t.cast}/${t.seats} 票，未交 ${t.uncast}；`
+      + `${open.home_short}=${t.home_votes}，${open.away_short}=${t.away_votes}；`
+      + `锁定胜方：${t.locked_winner_short??'无'}`;
+    document.getElementById('ballot-actions').innerHTML =
+      `<button onclick="vote(${open.session_id},1,'${open.home_team_id}')">1席投${open.home_short}</button>`
+      + `<button onclick="vote(${open.session_id},2,'${open.away_team_id}')">2席投${open.away_short}</button>`
+      + `<button onclick="claim(${open.session_id})">领口播稿</button>`;
+  } else {
+    document.getElementById('ballot-actions').innerHTML = '';
+  }
+}
+async function ballotDemo(){
+  const r = await fetch('/api/demo/ballot',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  const j = await r.json().catch(()=>null);
+  alert(r.ok ? '已开票局' : ('失败：'+JSON.stringify(j?.error??j)));
+  await load();
+}
+async function vote(sid, seat, team){
+  const r = await fetch(`/api/ballots/${sid}/votes`,{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({seat, team_id:team})});
+  const j = await r.json().catch(()=>null);
+  alert(r.ok ? `第${seat}席已投` : ('失败：'+JSON.stringify(j?.error??j)));
+  await load();
+}
+async function claim(sid){
+  const r = await fetch('/api/scripts',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({session_id:sid})});
+  const j = await r.json().catch(()=>null);
+  alert(r.ok ? `口播稿编号 ${j.number}` : ('不能领稿：'+JSON.stringify(j?.error??j)));
+  await load();
 }
 async function act(url, method){
   const r = await fetch(url,{method});

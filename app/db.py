@@ -51,6 +51,54 @@ CREATE TABLE IF NOT EXISTS meta (
     key         TEXT PRIMARY KEY,
     value       TEXT NOT NULL
 );
+
+-- ------------------------------------------------------------------ --
+-- 票局（ballot session）与口播稿。比赛/队伍引用只存文本快照：
+-- 重载或清空赛程时赛程表会被整单替换，但旧票局与旧稿需要保留下来
+-- 供“按编号查稿”回显“已作废”，因此不设指向 teams/matches 的外键。
+-- ------------------------------------------------------------------ --
+CREATE TABLE IF NOT EXISTS ballot_sessions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    match_id      TEXT NOT NULL,
+    seats         INTEGER NOT NULL,          -- 3..15
+    home_team_id  TEXT NOT NULL,             -- 开局时的场上双方快照
+    away_team_id  TEXT NOT NULL,
+    home_short    TEXT NOT NULL,
+    away_short    TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'open',   -- open / closed
+    opened_at     TEXT NOT NULL,
+    closed_at     TEXT,
+    close_reason  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ballots (
+    session_id  INTEGER NOT NULL REFERENCES ballot_sessions(id) ON DELETE CASCADE,
+    seat        INTEGER NOT NULL,            -- 1..seats
+    team_id     TEXT NOT NULL,               -- 只允许场上两队之一
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (session_id, seat)           -- 每席只计当前一票
+);
+
+CREATE TABLE IF NOT EXISTS scripts (
+    number          INTEGER PRIMARY KEY AUTOINCREMENT,  -- 口播稿编号，单调递增
+    session_id      INTEGER NOT NULL REFERENCES ballot_sessions(id),
+    match_id        TEXT NOT NULL,
+    home_team_id    TEXT NOT NULL,           -- 对阵快照
+    away_team_id    TEXT NOT NULL,
+    home_short      TEXT NOT NULL,
+    away_short      TEXT NOT NULL,
+    winner_team_id  TEXT NOT NULL,
+    winner_short    TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'valid',  -- valid / voided
+    issued_at       TEXT NOT NULL,
+    voided_at       TEXT,
+    voided_reason   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_scripts_session
+    ON scripts(session_id, status);
+CREATE INDEX IF NOT EXISTS idx_ballot_sessions_match
+    ON ballot_sessions(match_id, status);
 """
 
 
